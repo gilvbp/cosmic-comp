@@ -26,7 +26,9 @@ use smithay::{
             Fourcc,
         },
         drm::{
-            compositor::{BlitFrameResultError, DrmCompositor, FrameError, PrimaryPlaneElement},
+            compositor::{
+                BlitFrameResultError, DrmCompositor, FrameError, FrameMode, PrimaryPlaneElement,
+            },
             DrmDeviceFd, DrmEventMetadata, DrmEventTime, DrmNode, DrmSurface,
         },
         egl::EGLContext,
@@ -659,7 +661,7 @@ impl SurfaceThreadState {
                 GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
             ),
             gbm.clone(),
-            &[
+            [
                 Fourcc::Abgr2101010,
                 Fourcc::Argb2101010,
                 Fourcc::Abgr8888,
@@ -670,9 +672,9 @@ impl SurfaceThreadState {
             Some(gbm),
         ) {
             Ok(mut compositor) => {
-                if crate::utils::env::bool_var("COSMIC_DISABLE_DIRECT_SCANOUT").unwrap_or(false) {
+                /*if crate::utils::env::bool_var("COSMIC_DISABLE_DIRECT_SCANOUT").unwrap_or(false) {
                     compositor.use_direct_scanout(false);
-                }
+                }*/
                 self.active.store(true, Ordering::SeqCst);
                 self.compositor = Some(compositor);
                 Ok(())
@@ -1103,12 +1105,18 @@ impl SurfaceThreadState {
             .collect::<Vec<_>>();
 
             renderer = self.api.single_renderer(&self.target_node).unwrap();
-            compositor.render_frame(&mut renderer, &elements, [0.0, 0.0, 0.0, 1.0])
+            compositor.render_frame(
+                &mut renderer,
+                &elements,
+                [0.0, 0.0, 0.0, 1.0],
+                FrameMode::ALL,
+            )
         } else {
             compositor.render_frame(
                 &mut renderer,
                 &elements,
                 CLEAR_COLOR, // TODO use a theme neutral color
+                FrameMode::ALL,
             )
         };
         self.timings.draw_done(&self.clock);
