@@ -3,11 +3,11 @@
 use crate::{
     backend::render::{
         element::{CosmicElement, DamageElement},
-        init_shaders, workspace_elements, CursorMode, ElementFilter, GlMultiRenderer, CLEAR_COLOR,
+        init_shaders, output_elements, CursorMode, GlMultiRenderer, CLEAR_COLOR,
     },
     shell::Shell,
     state::SurfaceDmabufFeedback,
-    utils::{prelude::*, quirks::workspace_overview_is_open},
+    utils::prelude::*,
     wayland::{
         handlers::screencopy::{submit_buffer, FrameHolder, SessionData},
         protocols::screencopy::{
@@ -22,14 +22,13 @@ use smithay::{
     backend::{
         allocator::{
             format::FormatSet,
-            gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
+            gbm::{GbmAllocator, GbmDevice},
             Fourcc,
         },
         drm::{
-            compositor::{
-                BlitFrameResultError, DrmCompositor, FrameError, FrameMode, PrimaryPlaneElement,
-            },
-            DrmDeviceFd, DrmEventMetadata, DrmEventTime, DrmNode, DrmSurface,
+            compositor::{BlitFrameResultError, FrameError, FrameMode, PrimaryPlaneElement},
+            output::DrmOutput,
+            DrmDeviceFd, DrmEventMetadata, DrmEventTime, DrmNode,
         },
         egl::EGLContext,
         renderer::{
@@ -56,10 +55,7 @@ use smithay::{
             timer::{TimeoutAction, Timer},
             EventLoop, LoopHandle, RegistrationToken,
         },
-        drm::{
-            control::{connector, crtc, Mode},
-            Device as _,
-        },
+        drm::control::{connector, crtc, Mode},
         wayland_protocols::wp::{
             linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1,
             presentation_time::server::wp_presentation_feedback,
@@ -126,7 +122,7 @@ pub struct SurfaceThreadState {
     primary_node: DrmNode,
     target_node: DrmNode,
     active: Arc<AtomicBool>,
-    compositor: Option<GbmDrmCompositor>,
+    compositor: Option<GbmDrmOutput>,
 
     state: QueueState,
     timings: Timings,
@@ -185,7 +181,7 @@ impl MirroringState {
     }
 }
 
-pub type GbmDrmCompositor = DrmCompositor<
+pub type GbmDrmOutput = DrmOutput<
     GbmAllocator<DrmDeviceFd>,
     GbmDevice<DrmDeviceFd>,
     Option<(
@@ -223,9 +219,7 @@ impl Default for QueueState {
 pub enum ThreadCommand {
     Suspend,
     Resume {
-        surface: DrmSurface,
-        gbm: GbmDevice<DrmDeviceFd>,
-        cursor_size: Size<u32, BufferCoords>,
+        compositor: GbmDrmOutput,
         vrr: bool,
         result: SyncSender<Result<()>>,
     },
@@ -407,32 +401,26 @@ impl Surface {
         let _ = self.thread_command.send(ThreadCommand::Suspend);
     }
 
-    pub fn resume(
-        &mut self,
-        surface: DrmSurface,
-        gbm: GbmDevice<DrmDeviceFd>,
-        cursor_size: Size<u32, BufferCoords>,
-        vrr: bool,
-    ) -> Result<()> {
+    pub fn resume(&mut self, compositor: GbmDrmOutput, vrr: bool) -> Result<()> {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        self.plane_formats = surface
-            .plane_info()
-            .formats
-            .iter()
-            .copied()
-            .chain(
-                surface
-                    .planes()
-                    .overlay
-                    .iter()
-                    .flat_map(|p| p.formats.iter().cloned()),
-            )
-            .collect::<FormatSet>();
+        self.plane_formats = compositor.with_compositor(|c| {
+            c.surface()
+                .plane_info()
+                .formats
+                .iter()
+                .copied()
+                .chain(
+                    c.surface()
+                        .planes()
+                        .overlay
+                        .iter()
+                        .flat_map(|p| p.formats.iter().cloned()),
+                )
+                .collect::<FormatSet>()
+        });
 
         let _ = self.thread_command.send(ThreadCommand::Resume {
-            surface,
-            gbm,
-            cursor_size,
+            compositor,
             vrr,
             result: tx,
         });
@@ -527,13 +515,11 @@ fn surface_thread(
         .insert_source(thread_receiver, move |command, _, state| match command {
             Event::Msg(ThreadCommand::Suspend) => state.suspend(),
             Event::Msg(ThreadCommand::Resume {
-                surface,
-                gbm,
-                cursor_size,
+                compositor,
                 vrr,
                 result,
             }) => {
-                let _ = result.send(state.resume(surface, gbm, cursor_size, vrr));
+                let _ = result.send(state.resume(compositor, vrr));
             }
             Event::Msg(ThreadCommand::NodeAdded { node, gbm, egl }) => {
                 if let Err(err) = state.node_added(node, gbm, egl) {
@@ -558,14 +544,18 @@ fn surface_thread(
             }
             Event::Msg(ThreadCommand::SetMode(mode, result)) => {
                 if let Some(compositor) = state.compositor.as_mut() {
-                    let _ = result.send(compositor.use_mode(mode).map_err(Into::into));
+                    let _ = result.send(
+                        compositor
+                            .with_compositor(|c| c.use_mode(mode))
+                            .map_err(Into::into),
+                    );
                 } else {
                     let _ = result.send(Err(anyhow::anyhow!("Set mode with inactive surface")));
                 }
             }
             Event::Msg(ThreadCommand::DpmsOff) => {
                 if let Some(compositor) = state.compositor.as_mut() {
-                    if let Err(err) = compositor.clear() {
+                    if let Err(err) = compositor.with_compositor(|c| c.clear()) {
                         error!("Failed to set DPMS off: {:?}", err);
                     }
                     match std::mem::replace(&mut state.state, QueueState::Idle) {
@@ -619,71 +609,20 @@ impl SurfaceThreadState {
         };
     }
 
-    fn resume(
-        &mut self,
-        surface: DrmSurface,
-        gbm: GbmDevice<DrmDeviceFd>,
-        cursor_size: Size<u32, BufferCoords>,
-        vrr: bool,
-    ) -> Result<()> {
-        let driver = surface.get_driver().ok();
-        let mut planes = surface.planes().clone();
-
-        // QUIRK: Using an overlay plane on a nvidia card breaks the display controller (wtf...)
-        if driver.is_some_and(|driver| {
-            driver
-                .name()
-                .to_string_lossy()
-                .to_lowercase()
-                .contains("nvidia")
-        }) {
-            planes.overlay = vec![];
-        }
-
-        let render_formats = self
-            .api
-            .single_renderer(&self.target_node)
-            .unwrap()
-            .dmabuf_formats();
-
+    fn resume(&mut self, compositor: GbmDrmOutput, vrr: bool) -> Result<()> {
+        let mode = compositor.with_compositor(|c| c.surface().pending_mode());
         self.timings
             .set_refresh_interval(Some(Duration::from_secs_f64(
-                1_000.0 / drm_helpers::calculate_refresh_rate(surface.pending_mode()) as f64,
+                1_000.0 / drm_helpers::calculate_refresh_rate(mode) as f64,
             )));
         self.timings.set_vrr(vrr);
 
-        match DrmCompositor::new(
-            &self.output,
-            surface,
-            Some(planes),
-            GbmAllocator::new(
-                gbm.clone(),
-                GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
-            ),
-            gbm.clone(),
-            [
-                Fourcc::Abgr2101010,
-                Fourcc::Argb2101010,
-                Fourcc::Abgr8888,
-                Fourcc::Argb8888,
-            ],
-            render_formats,
-            cursor_size,
-            Some(gbm),
-        ) {
-            Ok(mut compositor) => {
-                /*if crate::utils::env::bool_var("COSMIC_DISABLE_DIRECT_SCANOUT").unwrap_or(false) {
-                    compositor.use_direct_scanout(false);
-                }*/
-                self.active.store(true, Ordering::SeqCst);
-                self.compositor = Some(compositor);
-                Ok(())
-            }
-            Err(err) => {
-                self.active.store(false, Ordering::SeqCst);
-                Err(err.into())
-            }
-        }
+        /*if crate::utils::env::bool_var("COSMIC_DISABLE_DIRECT_SCANOUT").unwrap_or(false) {
+            compositor.use_direct_scanout(false);
+        }*/
+        self.active.store(true, Ordering::SeqCst);
+        self.compositor = Some(compositor);
+        Ok(())
     }
 
     fn node_added(
@@ -912,44 +851,21 @@ impl SurfaceThreadState {
 
         self.timings.start_render(&self.clock);
 
-        let mut elements = {
-            let shell = self.shell.read().unwrap();
-            let output = self.mirroring.as_ref().unwrap_or(&self.output);
-
-            let (previous_workspace, workspace) = shell.workspaces.active(output);
-            let (previous_idx, idx) = shell.workspaces.active_num(&output);
-            let previous_workspace = previous_workspace
-                .zip(previous_idx)
-                .map(|((w, start), idx)| (w.handle, idx, start));
-            let workspace = (workspace.handle, idx);
-
-            std::mem::drop(shell);
-
-            let element_filter = if workspace_overview_is_open(output) {
-                ElementFilter::LayerShellOnly
-            } else {
-                ElementFilter::All
-            };
-
-            workspace_elements(
-                Some(&render_node),
-                &mut renderer,
-                &self.shell,
-                self.clock.now(),
-                output,
-                previous_workspace,
-                workspace,
-                CursorMode::All,
-                element_filter,
-                #[cfg(not(feature = "debug"))]
-                None,
-                #[cfg(feature = "debug")]
-                Some((&self.egui, &self.timings)),
-            )
-            .map_err(|err| {
-                anyhow::format_err!("Failed to accumulate elements for rendering: {:?}", err)
-            })?
-        };
+        let mut elements = output_elements(
+            Some(&render_node),
+            &mut renderer,
+            &self.shell,
+            self.clock.now(),
+            self.mirroring.as_ref().unwrap_or(&self.output),
+            CursorMode::All,
+            #[cfg(not(feature = "debug"))]
+            None,
+            #[cfg(feature = "debug")]
+            Some((&self.egui, &self.timings)),
+        )
+        .map_err(|err| {
+            anyhow::format_err!("Failed to accumulate elements for rendering: {:?}", err)
+        })?;
         self.timings.elements_done(&self.clock);
 
         // we can't use the elements after `compositor.render_frame`,

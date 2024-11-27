@@ -15,24 +15,32 @@ use smithay::{
         egl::{context::ContextPriority, EGLContext, EGLDevice, EGLDisplay},
         input::InputEvent,
         libinput::{LibinputInputBackend, LibinputSessionInterface},
-        renderer::{glow::GlowRenderer, multigpu::GpuManager},
+        renderer::{
+            damage::Error as RenderError,
+            glow::GlowRenderer,
+            multigpu::{GpuManager, MultiRenderer},
+        },
         session::{libseat::LibSeatSession, Event as SessionEvent, Session},
         udev::{all_gpus, primary_gpu, UdevBackend, UdevEvent},
     },
     output::Output,
     reexports::{
         calloop::{Dispatcher, EventLoop, LoopHandle},
-        drm::control::{crtc, Device as _},
+        drm::{
+            control::{crtc, Device as _},
+            Device as _,
+        },
         input::{self, Libinput},
         wayland_server::{Client, DisplayHandle},
     },
-    utils::{DevPath, Size},
+    utils::{Clock, DevPath, Monotonic, Size},
     wayland::{dmabuf::DmabufGlobal, relative_pointer::RelativePointerManagerState},
 };
+use surface::GbmDrmOutput;
 use tracing::{error, info, trace, warn};
 
 use std::{
-    borrow::BorrowMut,
+    borrow::{BorrowMut, Cow},
     collections::{HashMap, HashSet},
     path::Path,
     sync::{atomic::AtomicBool, Arc, RwLock},
@@ -48,7 +56,7 @@ pub(crate) use surface::Surface;
 use device::*;
 pub use surface::Timings;
 
-use super::render::init_shaders;
+use super::render::{init_shaders, output_elements, CursorMode, CLEAR_COLOR};
 
 #[derive(Debug)]
 pub struct KmsState {
@@ -316,6 +324,7 @@ impl State {
                 &mut state.common.workspace_state.update(),
                 &state.common.xdg_activation_state,
                 state.common.startup_done.clone(),
+                &state.common.clock,
             );
             state.common.refresh();
         });
@@ -517,12 +526,13 @@ impl KmsState {
         Ok(())
     }
 
-    pub fn apply_config_for_outputs(
-        &mut self,
+    pub fn apply_config_for_outputs<'a, 'b>(
+        &'a mut self,
         test_only: bool,
-        loop_handle: &LoopHandle<'static, State>,
+        //_loop_handle: &'b LoopHandle<'static, State>,
         shell: Arc<RwLock<Shell>>,
         startup_done: Arc<AtomicBool>,
+        clock: &Clock<Monotonic>,
     ) -> Result<Vec<Output>, anyhow::Error> {
         if !self.session.is_active() {
             return Ok(Vec::new());
@@ -550,7 +560,7 @@ impl KmsState {
             // TODO: Right now we always keep crtcs of already enabled outputs,
             //  even if another configuration could potentially enable more outputs
 
-            let res_handles = device.drm.resource_handles()?;
+            let res_handles = device.drm.device().resource_handles()?;
             let free_crtcs = res_handles
                 .crtcs()
                 .iter()
@@ -575,16 +585,20 @@ impl KmsState {
                 });
 
             for conn in open_conns {
-                let conn_info = device.drm.get_connector(conn, false).with_context(|| {
-                    format!(
-                        "Failed to query drm device: {:?}",
-                        device.drm.dev_path().as_deref().map(Path::display),
-                    )
-                })?;
+                let conn_info = device
+                    .drm
+                    .device()
+                    .get_connector(conn, false)
+                    .with_context(|| {
+                        format!(
+                            "Failed to query drm device: {:?}",
+                            device.drm.device().dev_path().as_deref().map(Path::display),
+                        )
+                    })?;
                 'outer: for encoder_info in conn_info
                     .encoders()
                     .iter()
-                    .flat_map(|encoder_handle| device.drm.get_encoder(*encoder_handle))
+                    .flat_map(|encoder_handle| device.drm.device().get_encoder(*encoder_handle))
                 {
                     for crtc in res_handles.filter_crtcs(encoder_info.possible_crtcs()) {
                         if !free_crtcs.contains(&crtc) {
@@ -608,12 +622,19 @@ impl KmsState {
             }
 
             // reconfigure existing
+            let now = clock.now();
+            let output_map = device
+                .surfaces
+                .iter()
+                .map(|(crtc, surface)| (*crtc, surface.output.clone()))
+                .collect::<HashMap<_, _>>();
+
             for (crtc, surface) in device.surfaces.iter_mut() {
                 let output_config = surface.output.config();
 
                 let drm = &mut device.drm;
                 let conn = surface.connector;
-                let conn_info = drm.get_connector(conn, false)?;
+                let conn_info = drm.device().get_connector(conn, false)?;
                 let mode = conn_info
                     .modes()
                     .iter()
@@ -631,18 +652,62 @@ impl KmsState {
 
                 if !test_only {
                     if !surface.is_active() {
-                        let drm_surface = drm
-                            .create_surface(*crtc, *mode, &[conn])
-                            .with_context(|| "Failed to create drm surface")?;
-                        let gbm = device.gbm.clone();
-                        let cursor_size = drm.cursor_size();
+                        let compositor = {
+                            let mut planes = drm
+                                .device()
+                                .planes(crtc)
+                                .with_context(|| "Failed to enumerate planes")?;
+                            let driver = drm.device().get_driver().ok();
 
-                        let vrr = drm_helpers::set_vrr(drm, *crtc, conn, output_config.vrr)
-                            .unwrap_or(false);
+                            // QUIRK: Using an overlay plane on a nvidia card breaks the display controller (wtf...)
+                            if driver.is_some_and(|driver| {
+                                driver
+                                    .name()
+                                    .to_string_lossy()
+                                    .to_lowercase()
+                                    .contains("nvidia")
+                            }) {
+                                planes.overlay = vec![];
+                            }
+
+                            let compositor: GbmDrmOutput = drm
+                                .initialize_output(
+                                    &mut self
+                                        .api
+                                        .single_renderer(&device.render_node)
+                                        .with_context(|| "Failed to create renderer")?,
+                                    *crtc,
+                                    *mode,
+                                    &[conn],
+                                    &surface.output,
+                                    Some(planes),
+                                    |crtc, renderer| {
+                                        let output = output_map.get(crtc).unwrap();
+                                        let elements = output_elements(
+                                            Some(&device.render_node),
+                                            renderer,
+                                            &shell,
+                                            now,
+                                            &output,
+                                            CursorMode::All,
+                                            None,
+                                        )
+                                        .unwrap();
+                                        //.with_context(|| "Failed to render outputs")?;
+                                        (elements, CLEAR_COLOR)
+                                    },
+                                )
+                                .with_context(|| "Failed to create drm surface")?;
+                            compositor
+                        };
+
+                        let vrr =
+                            drm_helpers::set_vrr(drm.device(), *crtc, conn, output_config.vrr)
+                                .unwrap_or(false);
                         surface.output.set_adaptive_sync(vrr);
 
                         if let Some(bpc) = output_config.max_bpc {
-                            if let Err(err) = drm_helpers::set_max_bpc(drm, conn, bpc) {
+                            if let Err(err) = drm_helpers::set_max_bpc(drm.device(), conn, bpc) {
                                 warn!(
                                     ?bpc,
                                     ?err,
@@ -654,12 +719,12 @@ impl KmsState {
 
                         std::mem::drop(output_config);
                         surface
-                            .resume(drm_surface, gbm, cursor_size, vrr)
+                            .resume(compositor, vrr)
                             .context("Failed to create surface")?;
                     } else {
                         if output_config.vrr != surface.output.adaptive_sync() {
                             surface.output.set_adaptive_sync(drm_helpers::set_vrr(
-                                drm,
+                                drm.device(),
                                 surface.crtc,
                                 surface.connector,
                                 output_config.vrr,
@@ -675,6 +740,7 @@ impl KmsState {
 
             // add new ones
             let mut w = shell.read().unwrap().global_space().size.w as u32;
+            /*
             if !test_only {
                 for (conn, crtc) in new_pairings {
                     let (output, _) = device.connector_added(
@@ -692,6 +758,7 @@ impl KmsState {
                     all_outputs.push(output);
                 }
             }
+            */
 
             all_outputs.extend(outputs);
         }

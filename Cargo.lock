@@ -4667,7 +4667,7 @@ checksum = "3c5e1a9a646d36c3599cd173a41282daf47c44583ad367b8e6837255952e5c67"
 [[package]]
 name = "smithay"
 version = "0.3.0"
-source = "git+https://github.com/cmeissl/smithay?branch=feature/drm_auto_select#b10a37349d84a57f2007c95c02319b3a33541ed6"
+source = "git+https://github.com//smithay/smithay?branch=drakulix/drm_auto_select_tests#d9cab60deab65c5a0862fa3ed823f235d7f72fc9"
 dependencies = [
  "appendlist",
  "ash 0.38.0+1.3.281",

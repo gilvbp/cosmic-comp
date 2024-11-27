@@ -33,7 +33,7 @@ impl DrmLeaseHandler for State {
             .get_mut(&node)
             .ok_or(LeaseRejected::default())?;
 
-        let mut builder = DrmLeaseBuilder::new(&backend.drm);
+        let mut builder = DrmLeaseBuilder::new(backend.drm.device());
         for conn in request.connectors {
             if let Some((_, crtc)) = backend
                 .leased_connectors
@@ -44,6 +44,7 @@ impl DrmLeaseHandler for State {
                 builder.add_crtc(*crtc);
                 let planes = backend
                     .drm
+                    .device()
                     .planes(crtc)
                     .map_err(LeaseRejected::with_cause)?;
                 let (primary_plane, primary_plane_claim) = planes

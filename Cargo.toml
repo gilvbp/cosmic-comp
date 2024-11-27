@@ -119,4 +119,4 @@ inherits = "release"
 lto = "fat"
 
 [patch."https://github.com/Smithay/smithay.git"]
-smithay = { git = "https://github.com/cmeissl/smithay", branch = "feature/drm_auto_select" }
+smithay = { git = "https://github.com//smithay/smithay", branch = "drakulix/drm_auto_select_tests" }
