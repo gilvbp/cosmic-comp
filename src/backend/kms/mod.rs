@@ -19,7 +19,7 @@ use indexmap::IndexMap;
 use render::gles::GbmGlowBackend;
 use smithay::{
     backend::{
-        allocator::{Buffer, dmabuf::Dmabuf, format::FormatSet},
+        allocator::{Buffer, Format, dmabuf::Dmabuf, format::FormatSet},
         drm::{DrmDeviceFd, DrmNode, NodeType, VrrSupport, output::DrmOutputRenderElements},
         egl::{EGLContext, EGLDevice, EGLDisplay},
         input::InputEvent,
@@ -72,8 +72,29 @@ pub use surface::Timings;
 
 use super::render::{CLEAR_COLOR, CursorMode, output_elements};
 
+type ImportKey = (wayland_backend::server::ClientId, Format, i32, i32);
+
+// Only change probe order. Never cache EGL resources or blacklist a device.
+#[derive(Debug)]
+struct ImportHints<K, N>(std::collections::VecDeque<(K, N)>);
+
+impl<K: Eq, N: Copy> ImportHints<K, N> {
+    fn lookup(&self, key: &K) -> Option<N> {
+        self.0.iter().find(|(k, _)| k == key).map(|(_, n)| *n)
+    }
+
+    fn remember(&mut self, key: K, node: N) {
+        self.0.retain(|(k, _)| *k != key);
+        if self.0.len() >= 32 {
+            self.0.pop_back();
+        }
+        self.0.push_front((key, node));
+    }
+}
+
 #[derive(Debug)]
 pub struct KmsState {
+    import_hints: ImportHints<ImportKey, DrmNode>,
     pub drm_devices: IndexMap<DrmNode, Device>,
     pub input_devices: HashMap<String, input::Device>,
     pub primary_node: Arc<RwLock<Option<DrmNode>>>,
@@ -133,6 +154,7 @@ pub fn init_backend(
 
     // finish backend initialization
     state.backend = BackendData::Kms(KmsState {
+        import_hints: ImportHints(Default::default()),
         drm_devices: IndexMap::new(),
         input_devices: HashMap::new(),
         primary_node: Arc::new(RwLock::new(None)),
@@ -731,12 +753,29 @@ impl KmsState {
     ) -> Result<DrmNode> {
         let primary = *self.primary_node.read().unwrap();
         let format = dmabuf.format();
+        let requested = dmabuf.node();
+        let key = match (requested, client.as_ref()) {
+            (None, Some(client)) if self.drm_devices.len() > 1 => {
+                let size = dmabuf.size();
+                Some((client.id(), format, size.w, size.h))
+            }
+            _ => None,
+        };
+        let preferred = key
+            .as_ref()
+            .and_then(|key| self.import_hints.lookup(key))
+            .filter(|node| {
+                self.drm_devices.values().any(|device| {
+                    device.inner.render_node == *node && device.texture_formats.contains(&format)
+                })
+            })
+            .or(primary);
         let devices = self.drm_devices.values_mut().map(|device| {
             let supported = device.texture_formats.contains(&format);
             (device.inner.render_node, supported, &mut device.inner)
         });
         let (node, new_client) =
-            dmabuf::import_on_device(dmabuf.node(), primary, devices, |device| {
+            dmabuf::import_on_device(requested, preferred, devices, |device| {
                 device.import_dmabuf(
                     &dmabuf,
                     client.as_ref(),
@@ -747,6 +786,9 @@ impl KmsState {
 
         if new_client {
             self.refresh_used_devices()?;
+        }
+        if let Some(key) = key {
+            self.import_hints.remember(key, node);
         }
         dmabuf.set_node(node);
         Ok(node)
@@ -1341,5 +1383,44 @@ impl KmsGuard<'_> {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod import_hint_tests {
+    use super::{ImportHints, dmabuf::import_on_device};
+
+    #[test]
+    fn repeated_capture_skips_rejection_and_recovers_after_gpu_change() {
+        let mut hints = ImportHints(Default::default());
+        let key = (1, 1920, 1080);
+        let mut attempts = Vec::new();
+        for target in [2, 2, 1, 1] {
+            let preferred = hints.lookup(&key).or(Some(1));
+            let devices = [(1, true, 1), (2, true, 2)];
+            let (node, ()) = import_on_device(None, preferred, devices.into_iter(), |gpu| {
+                attempts.push(gpu);
+                anyhow::ensure!(gpu == target, "rejected");
+                Ok(())
+            })
+            .unwrap();
+            hints.remember(key, node);
+        }
+        assert_eq!(attempts, [1, 2, 2, 2, 1, 1]);
+        assert_eq!(hints.lookup(&(2, 1920, 1080)), None);
+        assert_eq!(hints.lookup(&(1, 3840, 2160)), None);
+    }
+
+    #[test]
+    fn hints_are_bounded_and_refresh_on_success() {
+        let mut hints = ImportHints(Default::default());
+        for key in 0..32 {
+            hints.remember(key, 1);
+        }
+        hints.remember(0, 2);
+        hints.remember(32, 1);
+        assert_eq!(hints.lookup(&0), Some(2));
+        assert_eq!(hints.lookup(&1), None);
+        assert_eq!(hints.0.len(), 32);
     }
 }
