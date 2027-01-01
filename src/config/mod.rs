@@ -44,6 +44,7 @@ use tracing::{error, warn};
 
 mod input_config;
 pub mod key_bindings;
+mod output_layout;
 mod types;
 
 use cosmic::config::CosmicTk;
@@ -53,11 +54,13 @@ use cosmic_comp_config::{
     KeyboardConfig, TileBehavior, XkbConfig, XwaylandDescaling, XwaylandEavesdropping, ZoomConfig,
     input::{DeviceState as InputDeviceState, InputConfig, TouchpadOverride},
     output::comp::{
-        OutputConfig, OutputInfo, OutputState, OutputsConfig, TransformDef, load_outputs,
+        OutputConfig, OutputIdentity, OutputInfo, OutputState, OutputsConfig, TransformDef,
+        load_outputs,
     },
     workspace::WorkspaceConfig,
 };
 pub use key_bindings::{Action, PrivateAction};
+use output_layout::{Persist, Screen, reliable_serial, select_layout, store_layout};
 use types::WlXkbConfig;
 
 #[derive(Debug)]
@@ -79,6 +82,7 @@ pub struct Config {
 #[derive(Debug)]
 pub struct DynamicConfig {
     outputs: (Option<PathBuf>, OutputsConfig),
+    outputs_persist: Persist,
     numlock: (Option<PathBuf>, NumlockStateConfig),
     accessibility_filter: (Option<PathBuf>, ScreenFilter),
 }
@@ -366,6 +370,7 @@ impl Config {
 
         DynamicConfig {
             outputs: (output_path, outputs),
+            outputs_persist: Persist::default(),
             numlock: (numlock_path, numlock),
             accessibility_filter: (filter_path, filter),
         }
@@ -428,37 +433,12 @@ impl Config {
         clock: &Clock<Monotonic>,
     ) -> anyhow::Result<()> {
         let outputs = output_state.outputs().collect::<Vec<_>>();
-        let mut infos = outputs
-            .iter()
-            .cloned()
-            .map(Into::<crate::config::CompOutputInfo>::into)
-            .map(|i| i.0)
-            .collect::<Vec<_>>();
-        infos.sort();
+        let screens = outputs.iter().map(screen_for_output).collect::<Vec<_>>();
 
-        if let Some(configs) = self
-            .dynamic_conf
-            .outputs()
-            .config
-            .get(&infos)
-            .filter(|configs| {
-                if configs
-                    .iter()
-                    .all(|config| config.enabled == OutputState::Disabled)
-                {
-                    if !configs.is_empty() {
-                        error!(
-                            "Broken config, all outputs disabled. Resetting... {:?}",
-                            configs
-                        );
-                    }
-                    false
-                } else {
-                    true
-                }
-            })
-            .cloned()
-        {
+        // Nothing may overwrite the saved layout, until this one was applied successfully.
+        self.dynamic_conf.outputs_persist = Persist::Frozen;
+
+        if let Some(layout) = select_layout(self.dynamic_conf.outputs(), &screens) {
             let known_good_configs = outputs
                 .iter()
                 .map(|output| {
@@ -472,8 +452,7 @@ impl Config {
                 .collect::<Vec<_>>();
 
             let mut found_outputs = Vec::new();
-            for (name, output_config) in infos.iter().map(|o| &o.connector).zip(configs) {
-                let output = outputs.iter().find(|o| &o.name() == name).unwrap().clone();
+            for (output, output_config) in outputs.iter().zip(layout.configs) {
                 let enabled = output_config.enabled.clone();
                 *output
                     .user_data()
@@ -527,6 +506,7 @@ impl Config {
                     }
                 }
             } else {
+                self.dynamic_conf.outputs_persist = layout.persist;
                 for (output, enabled) in found_outputs {
                     if enabled == OutputState::Enabled {
                         output_state.enable_head(&output);
@@ -583,6 +563,7 @@ impl Config {
                     clock,
                 )
                 .context("Failed to set new config")?;
+            self.dynamic_conf.outputs_persist = Persist::Unconfirmed;
 
             for output in outputs {
                 if output
@@ -605,29 +586,31 @@ impl Config {
         Ok(())
     }
 
+    /// Saves a layout that was explicitly requested by the user
+    pub fn confirm_outputs(
+        &mut self,
+        outputs: impl Iterator<Item = impl std::borrow::Borrow<Output>>,
+    ) {
+        self.dynamic_conf.outputs_persist = Persist::Confirmed;
+        self.write_outputs(outputs);
+    }
+
+    /// Saves the current layout, unless it is just a fallback for the saved one
     pub fn write_outputs(
         &mut self,
         outputs: impl Iterator<Item = impl std::borrow::Borrow<Output>>,
     ) {
-        let mut infos = outputs
+        let persist = self.dynamic_conf.outputs_persist;
+        if persist == Persist::Frozen {
+            return;
+        }
+        let screens = outputs
             .map(|o| {
                 let o = o.borrow();
-                (
-                    Into::<CompOutputInfo>::into(o.clone()).0,
-                    o.user_data()
-                        .get::<RefCell<OutputConfig>>()
-                        .unwrap()
-                        .borrow()
-                        .clone(),
-                )
+                (screen_for_output(o), o.config().clone())
             })
-            .collect::<Vec<(OutputInfo, OutputConfig)>>();
-        infos.sort_by(|(a, _), (b, _)| a.cmp(b));
-        let (infos, configs) = infos.into_iter().unzip();
-        self.dynamic_conf
-            .outputs_mut()
-            .config
-            .insert(infos, configs);
+            .collect::<Vec<_>>();
+        store_layout(&mut self.dynamic_conf.outputs_mut(), screens, persist);
     }
 
     pub fn xkb_config(&self) -> XkbConfig {
@@ -1071,16 +1054,23 @@ fn config_changed(config: cosmic_config::Config, keys: Vec<String>, state: &mut 
     }
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CompOutputInfo(OutputInfo);
+/// Stable location of the GPU and the port an output is connected to
+pub struct OutputPath(pub String);
 
-impl From<Output> for CompOutputInfo {
-    fn from(o: Output) -> CompOutputInfo {
-        let physical = o.physical_properties();
-        CompOutputInfo(OutputInfo {
-            connector: o.name(),
+fn screen_for_output(output: &Output) -> Screen {
+    let physical = output.physical_properties();
+    Screen {
+        info: OutputInfo {
+            connector: output.name(),
             make: physical.make,
             model: physical.model,
-        })
+        },
+        identity: OutputIdentity {
+            serial: reliable_serial(&physical.serial_number),
+            path: output
+                .user_data()
+                .get::<OutputPath>()
+                .map(|path| path.0.clone()),
+        },
     }
 }

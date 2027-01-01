@@ -225,7 +225,7 @@ impl State {
         }
         self.common
             .config
-            .write_outputs(self.common.output_configuration_state.outputs());
+            .confirm_outputs(self.common.output_configuration_state.outputs());
         self.common.event_loop_handle.insert_idle(move |state| {
             state.common.output_configuration_state.update();
         });

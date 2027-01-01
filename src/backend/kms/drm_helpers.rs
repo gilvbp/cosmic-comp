@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, anyhow};
 use libdisplay_info::{edid::DisplayDescriptorTag, info::Info};
 use smithay::{
-    backend::drm::DrmDevice,
+    backend::drm::{DrmDevice, DrmNode},
     reexports::drm::control::{
         AtomicCommitFlags, Device as ControlDevice, Mode, ModeFlags, PlaneType, ResourceHandle,
         atomic::AtomicModeReq,
@@ -274,6 +274,53 @@ pub fn calculate_refresh_rate(mode: Mode) -> u32 {
     }
 
     refresh as u32
+}
+
+/// Returns the PCI address of the GPU and the position of the port on it.
+///
+/// Connector names and card numbers depend on the order devices are registered in.
+/// Returns `None` for ports that are created dynamically, as their order isn't stable either.
+pub fn stable_path(
+    device: &impl ControlDevice,
+    node: DrmNode,
+    connector: connector::Handle,
+) -> Option<String> {
+    let is_mst = |conn| get_property_val(device, conn, "PATH").is_ok_and(|(_, blob)| blob != 0);
+    if is_mst(connector) {
+        return None;
+    }
+
+    let sysfs = std::fs::canonicalize(format!(
+        "/sys/dev/char/{}:{}/device",
+        node.major(),
+        node.minor()
+    ))
+    .ok()?;
+    let subsystem = std::fs::canonicalize(sysfs.join("subsystem")).ok()?;
+    if subsystem.file_name()? != "pci" {
+        return None;
+    }
+
+    let interface = device.get_connector(connector, false).ok()?.interface();
+    let port = device
+        .resource_handles()
+        .ok()?
+        .connectors()
+        .iter()
+        .take_while(|conn| **conn != connector)
+        .filter(|conn| {
+            device
+                .get_connector(**conn, false)
+                .is_ok_and(|info| info.interface() == interface)
+                && !is_mst(**conn)
+        })
+        .count();
+    Some(format!(
+        "pci-{}/{}-{}",
+        sysfs.file_name()?.to_str()?,
+        interface.as_str(),
+        port
+    ))
 }
 
 pub fn get_minimum_refresh_rate(

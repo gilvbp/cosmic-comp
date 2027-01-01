@@ -5,7 +5,7 @@ use crate::{
         kms::render::gles::GbmGlowBackend,
         render::{CLEAR_COLOR, CursorMode, GlMultiRenderer, init_shaders, output_elements},
     },
-    config::{CompTransformDef, EdidProduct, ScreenFilter},
+    config::{CompTransformDef, EdidProduct, OutputPath, ScreenFilter},
     shell::Shell,
     utils::{env::dev_list_var, prelude::*},
     wayland::handlers::image_copy_capture::PendingImageCopyData,
@@ -1038,7 +1038,7 @@ impl InnerDevice {
             .get(&conn)
             .cloned()
             .map(Ok)
-            .unwrap_or_else(|| create_output_for_conn(drm, conn))
+            .unwrap_or_else(|| create_output_for_conn(drm, self.dev_node, conn))
             .context("Failed to create `Output`")?;
 
         let non_desktop = match drm_helpers::get_property_val(drm, conn, "non-desktop") {
@@ -1216,7 +1216,11 @@ impl InnerDevice {
     }
 }
 
-fn create_output_for_conn(drm: &mut DrmDevice, conn: connector::Handle) -> Result<Output> {
+fn create_output_for_conn(
+    drm: &mut DrmDevice,
+    dev_node: DrmNode,
+    conn: connector::Handle,
+) -> Result<Output> {
     let conn_info = drm
         .get_connector(conn, false)
         .with_context(|| "Failed to query connector info")?;
@@ -1252,6 +1256,9 @@ fn create_output_for_conn(drm: &mut DrmDevice, conn: connector::Handle) -> Resul
                 .unwrap_or_else(|| String::from("Unknown")),
         },
     );
+    if let Some(path) = drm_helpers::stable_path(drm, dev_node, conn) {
+        output.user_data().insert_if_missing(|| OutputPath(path));
+    }
     if let Some(edid) = edid_info.as_ref().and_then(|x| x.edid()) {
         output
             .user_data()
