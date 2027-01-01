@@ -219,7 +219,7 @@ impl BlurElement {
         renderer: &mut R,
         state: &mut BlurState,
         geometry: Rectangle<f64, Logical>,
-        region: &Vec<Rectangle<i32, Logical>>,
+        region: &[Rectangle<i32, Logical>],
         output_scale: f64,
         radii: [u8; 4],
         strength: usize,
@@ -738,7 +738,10 @@ mod test {
 
         // Everything affecting the result does
         assert_ne!(commit, blur_commit(&ContextId::new(), src, output, &region));
-        assert_ne!(commit, blur_commit(&renderer, src.upscale(1.5), output, &region));
+        assert_ne!(
+            commit,
+            blur_commit(&renderer, src.upscale(1.5), output, &region)
+        );
         assert_ne!(commit, blur_commit(&renderer, src, output, &[]));
     }
 }
