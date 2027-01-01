@@ -62,6 +62,7 @@ use std::{
 };
 
 mod device;
+mod dmabuf;
 mod drm_helpers;
 pub mod render;
 mod surface;
@@ -728,61 +729,26 @@ impl KmsState {
         _global: &DmabufGlobal,
         dmabuf: Dmabuf,
     ) -> Result<DrmNode> {
-        let device_node = dmabuf
-            .node()
-            .unwrap_or_else(|| self.primary_node.read().unwrap().unwrap());
-        let mut device = self
-            .drm_devices
-            .values_mut()
-            .find(|dev| dev.inner.render_node == device_node)
-            .ok_or(anyhow::anyhow!(
-                "Unable to find device for node: {}",
-                device_node
-            ))?;
-
-        // If device advertised to client doesn't support format/modifier, select
-        // first device that does. This is needed for image-copy from
-        // output/toplevel on a different node.
-        if dmabuf.node().is_none() && !device.texture_formats.contains(&dmabuf.format()) {
-            device = self
-                .drm_devices
-                .values_mut()
-                .find(|device| device.texture_formats.contains(&dmabuf.format()))
-                .context("Dmabuf cannot be imported on any gpu")?;
-        }
-
-        let new_client = if let Some(client) = client {
-            let new = device.inner.active_clients.insert(client.id());
-            device.inner.update_egl(
-                self.primary_node.read().unwrap().as_ref(),
-                self.api.as_mut(),
-            )? && new
-        } else {
-            false
-        };
-
-        let egl = device
-            .inner
-            .egl
-            .as_ref()
-            .context("EGL initialization Error")?;
-        egl.display
-            .create_image_from_dmabuf(&dmabuf)
-            .inspect(|image| unsafe {
-                smithay::backend::egl::ffi::egl::DestroyImageKHR(
-                    **egl.display.get_display_handle(),
-                    *image,
-                );
-            })
-            .context("Failed to create EGLImage from dmabuf")?;
-
-        let node = device.inner.render_node;
-        dmabuf.set_node(node);
+        let primary = *self.primary_node.read().unwrap();
+        let format = dmabuf.format();
+        let devices = self.drm_devices.values_mut().map(|device| {
+            let supported = device.texture_formats.contains(&format);
+            (device.inner.render_node, supported, &mut device.inner)
+        });
+        let (node, new_client) =
+            dmabuf::import_on_device(dmabuf.node(), primary, devices, |device| {
+                device.import_dmabuf(
+                    &dmabuf,
+                    client.as_ref(),
+                    primary.as_ref(),
+                    self.api.as_mut(),
+                )
+            })?;
 
         if new_client {
             self.refresh_used_devices()?;
         }
-
+        dmabuf.set_node(node);
         Ok(node)
     }
 
